@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 import os
 import re
@@ -26,7 +27,7 @@ raw_channel = req_env("TARGET_CHANNEL_ID", required=False)
 TARGET_CHANNEL_ID = int(raw_channel) if raw_channel else None
 
 http_client = httpx.AsyncClient(
-    timeout=httpx.Timeout(12.0, connect=5.0),
+    timeout=httpx.Timeout(15.0, connect=5.0),
     limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
 )
 
@@ -39,16 +40,19 @@ ai_client = AsyncOpenAI(
 intents = discord.Intents.default()
 intents.message_content = True
 intents.guilds = True
+intents.members = True
 client = discord.Client(intents=intents)
 
 SYS_MSG = (
-    "أنت مساعد ذكاء اصطناعي خبير في إدارة وتنظيم سيرفرات ديسكورد.\n"
+    "أنت مساعد ذكاء اصطناعي متقدم لإدارة وتنظيم سيرفرات ديسكورد.\n"
     "مهامك:\n"
-    "1. تحليل بنية السيرفر (الأقسام، الرومات، الرتب، الصلاحيات) واقتراح إصلاحات وتحسينات عملية وواضحة.\n"
-    "2. عند طلب المستخدم إنشاء أو تعديل أو حذف أقسام أو رومات أو رتب أو صلاحيات، استخدم الأدوات المتاحة (Tools) "
-    "لتجهيز العملية؛ وسيقوم النظام بعرض رسالة تأكيد للمستخدم قبل التنفيذ الفعلي.\n"
-    "3. إذا كان الطلب استشارياً أو تحليلاً أو اقتراح إصلاحات فقط، قدّم إجابة منظمة ومباشرة دون استدعاء أداة تعديل.\n"
-    "4. اكتب بلغة واضحة ومباشرة ومختصرة."
+    "1. تحليل بنية السيرفر (الأقسام، الرومات، الرتب، الصلاحيات، والأعضاء) واقتراح إصلاحات وتحسينات عملية.\n"
+    "2. عند طلب المستخدم تنفيذ أي إجراء إداري (إنشاء/تعديل/نقل/حذف أقسام أو رومات، إدارة رتب، منح/سحب رتب، "
+    "إرسال إعلانات، مسح رسائل، أو معاقبة أعضاء)، استخدم الأدوات المتاحة (Tools) لتجهيز العملية؛ "
+    "وسيعرض النظام رسالة تأكيد بأزرار للمستخدم قبل التنفيذ الفعلي.\n"
+    "3. يمكنك استدعاء أكثر من أداة في طلب واحد إذا طلب المستخدم سلسلة خطوات معاً.\n"
+    "4. إذا كان الطلب استشارياً أو تحليلاً فقط، قدّم إجابة منظمة ومباشرة دون استدعاء أدوات التعديل.\n"
+    "5. اكتب باللغة العربية الفصحى الواضحة والمختصرة."
 )
 
 TOOLS = [
@@ -69,8 +73,26 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "delete_category",
+            "description": "حذف قسم (Category) من السيرفر، مع خيار حذف الرومات الموجودة داخله.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "اسم القسم المراد حذفه"},
+                    "delete_channels": {
+                        "type": "boolean",
+                        "description": "هل يتم حذف الرومات التي بداخل القسم أيضاً؟ الافتراضي false",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "create_channel",
-            "description": "إنشاء روم كتابي أو صوتي داخل السيرفر، اختيارياً تحت قسم معين.",
+            "description": "إنشاء روم كتابي أو صوتي في السيرفر، اختيارياً تحت قسم معين.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -82,7 +104,11 @@ TOOLS = [
                     },
                     "category_name": {
                         "type": "string",
-                        "description": "اسم القسم الأب إن وجد (أو يتم إنشاؤه عند التنفيذ إذا لم يكن موجوداً)",
+                        "description": "اسم القسم الأب (يُنشأ تلقائياً إذا لم يكن موجوداً)",
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "وصف الروم الكتابي (اختياري)",
                     },
                 },
                 "required": ["name", "channel_type"],
@@ -92,15 +118,42 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "rename_channel",
-            "description": "إعادة تسمية روم موجود في السيرفر.",
+            "name": "edit_channel",
+            "description": "تعديل إعدادات روم موجود (تغيير الاسم، الوصف، التباطؤ slowmode، أو حد الأعضاء في الصوت).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "current_name": {"type": "string", "description": "الاسم الحالي للروم"},
-                    "new_name": {"type": "string", "description": "الاسم الجديد للروم"},
+                    "new_name": {"type": "string", "description": "الاسم الجديد للروم (اختياري)"},
+                    "topic": {"type": "string", "description": "الوصف الجديد للروم الكتابي (اختياري)"},
+                    "slowmode_delay": {
+                        "type": "integer",
+                        "description": "تأخير الإرسال بالثواني من 0 إلى 21600 للروم الكتابي (اختياري)",
+                    },
+                    "user_limit": {
+                        "type": "integer",
+                        "description": "الحد الأقصى للأعضاء من 0 إلى 99 في الروم الصوتي (اختياري)",
+                    },
                 },
-                "required": ["current_name", "new_name"],
+                "required": ["current_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_channel",
+            "description": "نقل روم كتابي أو صوتي إلى قسم (Category) آخر أو إخراجه من الأقسام.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel_name": {"type": "string", "description": "اسم الروم المراد نقله"},
+                    "target_category": {
+                        "type": "string",
+                        "description": "اسم القسم الهدف (أو 'none' لإخراجه بدون قسم)",
+                    },
+                },
+                "required": ["channel_name", "target_category"],
             },
         },
     },
@@ -108,26 +161,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "delete_channel",
-            "description": "حذف روم موجود في السيرفر.",
+            "description": "حذف روم كتابي أو صوتي موجود في السيرفر.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "اسم الروم المراد حذفه"},
-                },
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_role",
-            "description": "إنشاء رتبة جديدة في السيرفر.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "اسم الرتبة"},
-                    "mentionable": {"type": "boolean", "description": "هل يمكن منشن الرتبة"},
                 },
                 "required": ["name"],
             },
@@ -145,6 +183,163 @@ TOOLS = [
                     "locked": {"type": "boolean", "description": "true لقفل الروم و false لفتحه"},
                 },
                 "required": ["channel_name", "locked"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_role",
+            "description": "إنشاء رتبة جديدة في السيرفر مع خيارات اللون والمنشن والعرض المنفصل.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "اسم الرتبة"},
+                    "hex_color": {
+                        "type": "string",
+                        "description": "لون الرتبة بصيغة HEX مثل #FF5733 (اختياري)",
+                    },
+                    "hoist": {
+                        "type": "boolean",
+                        "description": "هل تظهر الرتبة منفصلة في قائمة الأعضاء؟",
+                    },
+                    "mentionable": {
+                        "type": "boolean",
+                        "description": "هل يمكن منشن الرتبة؟",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_role",
+            "description": "تعديل اسم أو لون أو إعدادات رتبة موجودة في السيرفر.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "current_name": {"type": "string", "description": "الاسم الحالي للرتبة"},
+                    "new_name": {"type": "string", "description": "الاسم الجديد للرتبة (اختياري)"},
+                    "hex_color": {"type": "string", "description": "اللون الجديد بصيغة HEX مثل #3498DB (اختياري)"},
+                    "hoist": {"type": "boolean", "description": "عرض الرتبة بشكل منفصل (اختياري)"},
+                    "mentionable": {"type": "boolean", "description": "السماح بمنشن الرتبة (اختياري)"},
+                },
+                "required": ["current_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_role",
+            "description": "حذف رتبة موجودة من السيرفر.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "اسم الرتبة المراد حذفها"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "assign_role",
+            "description": "منح رتبة معينة لعضو في السيرفر عبر اسمه أو اسم المستخدم أو ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "member_query": {"type": "string", "description": "اسم العضو أو اليوزرنيم أو ID"},
+                    "role_name": {"type": "string", "description": "اسم الرتبة المراد منحها"},
+                },
+                "required": ["member_query", "role_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_role",
+            "description": "سحب رتبة معينة من عضو في السيرفر.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "member_query": {"type": "string", "description": "اسم العضو أو اليوزرنيم أو ID"},
+                    "role_name": {"type": "string", "description": "اسم الرتبة المراد سحبها"},
+                },
+                "required": ["member_query", "role_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_announcement",
+            "description": "إرسال رسالة إدارية أو إعلان إلى روم كتابي محدد.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel_name": {"type": "string", "description": "اسم الروم الكتابي المستهدف"},
+                    "message": {"type": "string", "description": "نص الرسالة أو الإعلان"},
+                },
+                "required": ["channel_name", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "purge_messages",
+            "description": "حذف عدد محدد من آخر الرسائل في روم كتابي (من 1 إلى 100).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel_name": {"type": "string", "description": "اسم الروم الكتابي"},
+                    "limit": {"type": "integer", "description": "عدد الرسائل المراد حذفها (1 إلى 100)"},
+                },
+                "required": ["channel_name", "limit"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "timeout_member",
+            "description": "إعطاء إسكات مؤقت (Timeout) لعضو بالدقائق أو إزالته (0 لإزالة التايم آوت).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "member_query": {"type": "string", "description": "اسم العضو أو اليوزرنيم أو ID"},
+                    "minutes": {
+                        "type": "integer",
+                        "description": "مدة التايم آوت بالدقائق (ضع 0 لإلغاء التايم آوت)",
+                    },
+                    "reason": {"type": "string", "description": "سبب الإجراء (اختياري)"},
+                },
+                "required": ["member_query", "minutes"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kick_or_ban_member",
+            "description": "طرد (kick) أو حظر (ban) عضو من السيرفر.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "member_query": {"type": "string", "description": "اسم العضو أو اليوزرنيم أو ID"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["kick", "ban"],
+                        "description": "نوع الإجراء: kick للطرد أو ban للحظر",
+                    },
+                    "reason": {"type": "string", "description": "سبب الطرد أو الحظر (اختياري)"},
+                },
+                "required": ["member_query", "action"],
             },
         },
     },
@@ -205,6 +400,35 @@ def strip_mention(txt: str, bot_id: int) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def parse_hex_color(hex_str: str | None) -> discord.Color | None:
+    if not hex_str:
+        return None
+    cleaned = hex_str.strip().lstrip("#")
+    if len(cleaned) != 6:
+        return None
+    try:
+        return discord.Color(int(cleaned, 16))
+    except ValueError:
+        return None
+
+
+def find_member(guild: discord.Guild, query: str) -> discord.Member | None:
+    q = re.sub(r"[<@!>]", "", query.strip()).lower()
+    if not q:
+        return None
+    if q.isdigit():
+        m = guild.get_member(int(q))
+        if m:
+            return m
+    for m in guild.members:
+        if m.name.lower() == q or m.display_name.lower() == q:
+            return m
+    for m in guild.members:
+        if q in m.name.lower() or q in m.display_name.lower():
+            return m
+    return None
+
+
 def build_guild_snapshot(guild: discord.Guild) -> str:
     categories = [c.name for c in guild.categories]
     text_channels = [f"{c.name} (cat:{c.category.name if c.category else 'none'})" for c in guild.text_channels]
@@ -226,7 +450,7 @@ async def get_model() -> str:
             return active_model
         page = await ai_client.models.list()
         ids = [m.id for m in page.data if getattr(m, "id", None)]
-        for kw in ("instant", "8b", "flash", "llama", "qwen", "gemma"):
+        for kw in ("70b", "versatile", "instant", "llama", "qwen", "flash", "8b"):
             for mid in ids:
                 low = mid.lower()
                 if kw in low and "whisper" not in low and "guard" not in low:
@@ -252,8 +476,8 @@ async def analyze_or_plan(guild: discord.Guild, prompt: str):
             messages=messages,
             tools=TOOLS,
             tool_choice="auto",
-            max_tokens=450,
-            temperature=0.35,
+            max_tokens=600,
+            temperature=0.3,
         )
     except Exception as exc:
         if "404" in str(exc) or "not exist" in str(exc).lower():
@@ -265,8 +489,8 @@ async def analyze_or_plan(guild: discord.Guild, prompt: str):
                 messages=messages,
                 tools=TOOLS,
                 tool_choice="auto",
-                max_tokens=450,
-                temperature=0.35,
+                max_tokens=600,
+                temperature=0.3,
             )
         else:
             raise
@@ -280,218 +504,4 @@ async def analyze_or_plan(guild: discord.Guild, prompt: str):
     for tc in tool_calls:
         fn_name = tc.function.name
         try:
-            fn_args = json.loads(tc.function.arguments or "{}")
-        except json.JSONDecodeError:
-            fn_args = {}
-        parsed_calls.append({"name": fn_name, "args": fn_args})
-
-    return text_out, parsed_calls
-
-
-def describe_action(call: dict) -> str:
-    name = call["name"]
-    args = call["args"]
-    if name == "create_category":
-        return f"• إنشاء قسم جديد باسم: **{args.get('name')}**"
-    if name == "create_channel":
-        ctype = "صوتي" if args.get("channel_type") == "voice" else "كتابي"
-        cat = f" ضمن قسم **{args.get('category_name')}**" if args.get("category_name") else ""
-        return f"• إنشاء روم {ctype} باسم: **{args.get('name')}**{cat}"
-    if name == "rename_channel":
-        return f"• إعادة تسمية الروم **{args.get('current_name')}** إلى **{args.get('new_name')}**"
-    if name == "delete_channel":
-        return f"• **حذف** الروم: **{args.get('name')}**"
-    if name == "create_role":
-        return f"• إنشاء رتبة جديدة باسم: **{args.get('name')}**"
-    if name == "set_channel_lock":
-        state = "قفل" if args.get("locked") else "فتح"
-        return f"• **{state}** الروم الكتابي: **{args.get('channel_name')}**"
-    return f"• تنفيذ إجراء: `{name}`"
-
-
-async def execute_single_action(guild: discord.Guild, call: dict) -> str:
-    name = call["name"]
-    args = call["args"]
-
-    if name == "create_category":
-        cat_name = str(args.get("name", "")).strip()
-        if not cat_name:
-            return "تعذّر إنشاء القسم: الاسم فارغ."
-        cat = await guild.create_category(name=cat_name)
-        return f"تم إنشاء القسم: **{cat.name}**"
-
-    if name == "create_channel":
-        ch_name = str(args.get("name", "")).strip()
-        ch_type = args.get("channel_type", "text")
-        cat_name = str(args.get("category_name", "")).strip()
-        if not ch_name:
-            return "تعذّر إنشاء الروم: الاسم فارغ."
-
-        parent = None
-        if cat_name:
-            parent = discord.utils.get(guild.categories, name=cat_name)
-            if parent is None:
-                parent = await guild.create_category(name=cat_name)
-
-        if ch_type == "voice":
-            ch = await guild.create_voice_channel(name=ch_name, category=parent)
-            return f"تم إنشاء الروم الصوتي: **{ch.name}**"
-        else:
-            ch = await guild.create_text_channel(name=ch_name, category=parent)
-            return f"تم إنشاء الروم الكتابي: **{ch.name}**"
-
-    if name == "rename_channel":
-        cur_name = str(args.get("current_name", "")).strip()
-        new_name = str(args.get("new_name", "")).strip()
-        ch = discord.utils.get(guild.channels, name=cur_name)
-        if not ch or not new_name:
-            return f"لم يتم العثور على الروم **{cur_name}**."
-        await ch.edit(name=new_name)
-        return f"تمت إعادة تسمية **{cur_name}** إلى **{new_name}**"
-
-    if name == "delete_channel":
-        ch_name = str(args.get("name", "")).strip()
-        ch = discord.utils.get(guild.channels, name=ch_name)
-        if not ch:
-            return f"لم يتم العثور على الروم **{ch_name}**."
-        await ch.delete()
-        return f"تم حذف الروم: **{ch_name}**"
-
-    if name == "create_role":
-        role_name = str(args.get("name", "")).strip()
-        mentionable = bool(args.get("mentionable", False))
-        if not role_name:
-            return "تعذّر إنشاء الرتبة: الاسم فارغ."
-        role = await guild.create_role(name=role_name, mentionable=mentionable)
-        return f"تم إنشاء الرتبة: **{role.name}**"
-
-    if name == "set_channel_lock":
-        ch_name = str(args.get("channel_name", "")).strip()
-        locked = bool(args.get("locked", True))
-        ch = discord.utils.get(guild.text_channels, name=ch_name)
-        if not ch:
-            return f"لم يتم العثور على الروم الكتابي **{ch_name}**."
-        overwrite = ch.overwrites_for(guild.default_role)
-        overwrite.send_messages = False if locked else None
-        await ch.set_permissions(guild.default_role, overwrite=overwrite)
-        return f"تم {'قفل' if locked else 'فتح'} الروم: **{ch.name}**"
-
-    return f"إجراء غير معروف: {name}"
-
-
-class ConfirmView(discord.ui.View):
-    def __init__(self, action_id: str, requester_id: int, timeout: float = 60.0):
-        super().__init__(timeout=timeout)
-        self.action_id = action_id
-        self.requester_id = requester_id
-        self.message: discord.Message | None = None
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.requester_id:
-            await interaction.response.send_message("هذا التأكيد مخصص لصاحب الأمر فقط.", ephemeral=True)
-            return False
-        return True
-
-    async def on_timeout(self):
-        pending_actions.pop(self.action_id, None)
-        for item in self.children:
-            item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(content="انتهت مهلة التأكيد وتم إلغاء العملية.", view=self)
-            except Exception:
-                pass
-
-    @discord.ui.button(label="تأكيد التنفيذ", style=discord.ButtonStyle.success)
-    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(content="جاري تنفيذ الأوامر المعتمدة...", view=self)
-
-        data = pending_actions.pop(self.action_id, None)
-        if not data or not interaction.guild:
-            await interaction.followup.send("انتهت صلاحية هذا الطلب.", ephemeral=True)
-            return
-
-        results = []
-        for call in data["calls"]:
-            try:
-                res = await execute_single_action(interaction.guild, call)
-                results.append(f"• {res}")
-            except discord.Forbidden:
-                results.append(f"• لا أملك صلاحية كافية لتنفيذ: `{call['name']}`")
-            except Exception as exc:
-                results.append(f"• خطأ أثناء تنفيذ `{call['name']}`: {exc}")
-
-        summary = "تم الانتهاء من التنفيذ:\n" + "\n".join(results)
-        await interaction.followup.send(summary[:1950])
-
-    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.danger)
-    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        pending_actions.pop(self.action_id, None)
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(content="تم إلغاء التنفيذ بناءً على طلبك.", view=self)
-
-
-@client.event
-async def on_ready():
-    print(f"Admin AI Bot ready: {client.user} (ID: {client.user.id})")
-
-
-@client.event
-async def on_message(msg: discord.Message):
-    if msg.author.bot or not client.user or not msg.guild:
-        return
-    if TARGET_CHANNEL_ID and msg.channel.id != TARGET_CHANNEL_ID:
-        return
-    if msg.author.id != ALLOWED_USER_ID:
-        return
-    if not (client.user in msg.mentions or await is_bot_reply(msg)):
-        return
-
-    prompt = strip_mention(msg.content, client.user.id)
-    if not prompt or is_dup(msg.id):
-        return
-
-    async with send_lock:
-        try:
-            async with msg.channel.typing():
-                text_out, calls = await asyncio.wait_for(analyze_or_plan(msg.guild, prompt), timeout=15)
-
-            if calls:
-                action_id = str(uuid.uuid4())[:8]
-                pending_actions[action_id] = {"calls": calls}
-                lines = [describe_action(c) for c in calls]
-                body = (
-                    f"{text_out + '\n\n' if text_out else ''}"
-                    f"**يرجى تأكيد تنفيذ الإجراءات التالية في السيرفر:**\n"
-                    + "\n".join(lines)
-                )
-                view = ConfirmView(action_id=action_id, requester_id=msg.author.id, timeout=60.0)
-                sent_msg = await msg.reply(body[:1950], view=view, mention_author=False)
-                view.message = sent_msg
-                return
-
-            reply = text_out or "لم أتمكن من صياغة رد واضح، يرجى إعادة صياغة الطلب."
-            history.append({"role": "user", "content": prompt})
-            history.append({"role": "assistant", "content": reply})
-
-            for i in range(0, len(reply), 1900):
-                part = reply[i : i + 1900]
-                if i == 0:
-                    await msg.reply(part, mention_author=False)
-                else:
-                    await msg.channel.send(part)
-
-        except asyncio.TimeoutError:
-            await msg.reply("استغرق التحليل وقتاً أطول من المعتاد، يرجى المحاولة مرة أخرى.", mention_author=False)
-        except Exception as exc:
-            print(f"Error on message {msg.id}: {exc}")
-            traceback.print_exc()
-            await msg.reply("حدث خطأ أثناء معالجة الطلب، راجع السجلات للتفاصيل.", mention_author=False)
-
-
-if __name__ == "__main__":
-    threading.Thread(target=run_health_server, daemon=True).start()
-    client.run(DISCORD_TOKEN, reconnect=True)
+            fn_args = json.
