@@ -504,4 +504,377 @@ async def analyze_or_plan(guild: discord.Guild, prompt: str):
     for tc in tool_calls:
         fn_name = tc.function.name
         try:
-            fn_args = json.
+            fn_args = json.loads(tc.function.arguments or "{}")
+        except json.JSONDecodeError:
+            fn_args = {}
+        parsed_calls.append({"name": fn_name, "args": fn_args})
+
+    return text_out, parsed_calls
+
+
+def describe_action(call: dict) -> str:
+    name = call["name"]
+    args = call["args"]
+
+    if name == "create_category":
+        return f"• إنشاء قسم جديد باسم: **{args.get('name')}**"
+    if name == "delete_category":
+        extra = " مع حذف جميع الرومات بداخله" if args.get("delete_channels") else ""
+        return f"• **حذف** القسم: **{args.get('name')}**{extra}"
+    if name == "create_channel":
+        ctype = "صوتي" if args.get("channel_type") == "voice" else "كتابي"
+        cat = f" ضمن قسم **{args.get('category_name')}**" if args.get("category_name") else ""
+        return f"• إنشاء روم {ctype} باسم: **{args.get('name')}**{cat}"
+    if name == "edit_channel":
+        return f"• تعديل إعدادات الروم: **{args.get('current_name')}**"
+    if name == "move_channel":
+        return f"• نقل الروم **{args.get('channel_name')}** إلى قسم **{args.get('target_category')}**"
+    if name == "delete_channel":
+        return f"• **حذف** الروم: **{args.get('name')}**"
+    if name == "set_channel_lock":
+        state = "قفل" if args.get("locked") else "فتح"
+        return f"• **{state}** الروم الكتابي: **{args.get('channel_name')}**"
+    if name == "create_role":
+        return f"• إنشاء رتبة جديدة باسم: **{args.get('name')}**"
+    if name == "edit_role":
+        return f"• تعديل الرتبة: **{args.get('current_name')}**"
+    if name == "delete_role":
+        return f"• **حذف** الرتبة: **{args.get('name')}**"
+    if name == "assign_role":
+        return f"• منح رتبة **{args.get('role_name')}** للعضو **{args.get('member_query')}**"
+    if name == "remove_role":
+        return f"• سحب رتبة **{args.get('role_name')}** من العضو **{args.get('member_query')}**"
+    if name == "send_announcement":
+        return f"• إرسال رسالة إدارية في روم **{args.get('channel_name')}**"
+    if name == "purge_messages":
+        return f"• **حذف** آخر **{args.get('limit')}** رسالة في روم **{args.get('channel_name')}**"
+    if name == "timeout_member":
+        mins = int(args.get("minutes", 0))
+        if mins <= 0:
+            return f"• إلغاء التايم آوت عن العضو **{args.get('member_query')}**"
+        return f"• إعطاء تايم آوت للعضو **{args.get('member_query')}** لمدة **{mins}** دقيقة"
+    if name == "kick_or_ban_member":
+        act = "حظر (Ban)" if args.get("action") == "ban" else "طرد (Kick)"
+        return f"• **{act}** للعضو: **{args.get('member_query')}**"
+    return f"• تنفيذ إجراء: `{name}`"
+
+
+async def execute_single_action(guild: discord.Guild, call: dict) -> str:
+    name = call["name"]
+    args = call["args"]
+
+    if name == "create_category":
+        cat_name = str(args.get("name", "")).strip()
+        if not cat_name:
+            return "تعذّر إنشاء القسم: الاسم فارغ."
+        cat = await guild.create_category(name=cat_name)
+        return f"تم إنشاء القسم: **{cat.name}**"
+
+    if name == "delete_category":
+        cat_name = str(args.get("name", "")).strip()
+        del_chs = bool(args.get("delete_channels", False))
+        cat = discord.utils.get(guild.categories, name=cat_name)
+        if not cat:
+            return f"لم يتم العثور على القسم **{cat_name}**."
+        if del_chs:
+            for ch in list(cat.channels):
+                await ch.delete()
+        await cat.delete()
+        return f"تم حذف القسم: **{cat_name}**"
+
+    if name == "create_channel":
+        ch_name = str(args.get("name", "")).strip()
+        ch_type = args.get("channel_type", "text")
+        cat_name = str(args.get("category_name", "")).strip()
+        topic = str(args.get("topic", "")).strip() or None
+        if not ch_name:
+            return "تعذّر إنشاء الروم: الاسم فارغ."
+
+        parent = None
+        if cat_name:
+            parent = discord.utils.get(guild.categories, name=cat_name)
+            if parent is None:
+                parent = await guild.create_category(name=cat_name)
+
+        if ch_type == "voice":
+            ch = await guild.create_voice_channel(name=ch_name, category=parent)
+            return f"تم إنشاء الروم الصوتي: **{ch.name}**"
+        ch = await guild.create_text_channel(name=ch_name, category=parent, topic=topic)
+        return f"تم إنشاء الروم الكتابي: **{ch.name}**"
+
+    if name == "edit_channel":
+        cur_name = str(args.get("current_name", "")).strip()
+        ch = discord.utils.get(guild.channels, name=cur_name)
+        if not ch:
+            return f"لم يتم العثور على الروم **{cur_name}**."
+        kwargs = {}
+        if args.get("new_name"):
+            kwargs["name"] = str(args["new_name"]).strip()
+        if isinstance(ch, discord.TextChannel):
+            if "topic" in args and args["topic"] is not None:
+                kwargs["topic"] = str(args["topic"]).strip()
+            if "slowmode_delay" in args and args["slowmode_delay"] is not None:
+                kwargs["slowmode_delay"] = max(0, min(21600, int(args["slowmode_delay"])))
+        if isinstance(ch, discord.VoiceChannel) and "user_limit" in args and args["user_limit"] is not None:
+            kwargs["user_limit"] = max(0, min(99, int(args["user_limit"])))
+        if not kwargs:
+            return f"لم يتم تحديد تعديلات صالحة للروم **{cur_name}**."
+        await ch.edit(**kwargs)
+        return f"تم تحديث إعدادات الروم: **{ch.name}**"
+
+    if name == "move_channel":
+        ch_name = str(args.get("channel_name", "")).strip()
+        target_cat_name = str(args.get("target_category", "")).strip()
+        ch = discord.utils.get(guild.channels, name=ch_name)
+        if not ch or isinstance(ch, discord.CategoryChannel):
+            return f"لم يتم العثور على الروم **{ch_name}**."
+        if target_cat_name.lower() in ("none", "بدون", "لا يوجد"):
+            await ch.edit(category=None)
+            return f"تم إخراج الروم **{ch.name}** من الأقسام."
+        cat = discord.utils.get(guild.categories, name=target_cat_name)
+        if not cat:
+            cat = await guild.create_category(name=target_cat_name)
+        await ch.edit(category=cat)
+        return f"تم نقل الروم **{ch.name}** إلى قسم **{cat.name}**"
+
+    if name == "delete_channel":
+        ch_name = str(args.get("name", "")).strip()
+        ch = discord.utils.get(guild.channels, name=ch_name)
+        if not ch:
+            return f"لم يتم العثور على الروم **{ch_name}**."
+        await ch.delete()
+        return f"تم حذف الروم: **{ch_name}**"
+
+    if name == "set_channel_lock":
+        ch_name = str(args.get("channel_name", "")).strip()
+        locked = bool(args.get("locked", True))
+        ch = discord.utils.get(guild.text_channels, name=ch_name)
+        if not ch:
+            return f"لم يتم العثور على الروم الكتابي **{ch_name}**."
+        overwrite = ch.overwrites_for(guild.default_role)
+        overwrite.send_messages = False if locked else None
+        await ch.set_permissions(guild.default_role, overwrite=overwrite)
+        return f"تم {'قفل' if locked else 'فتح'} الروم: **{ch.name}**"
+
+    if name == "create_role":
+        role_name = str(args.get("name", "")).strip()
+        if not role_name:
+            return "تعذّر إنشاء الرتبة: الاسم فارغ."
+        color = parse_hex_color(args.get("hex_color")) or discord.Color.default()
+        hoist = bool(args.get("hoist", False))
+        mentionable = bool(args.get("mentionable", False))
+        role = await guild.create_role(name=role_name, color=color, hoist=hoist, mentionable=mentionable)
+        return f"تم إنشاء الرتبة: **{role.name}**"
+
+    if name == "edit_role":
+        cur_name = str(args.get("current_name", "")).strip()
+        role = discord.utils.get(guild.roles, name=cur_name)
+        if not role or role.is_default():
+            return f"لم يتم العثور على الرتبة **{cur_name}**."
+        kwargs = {}
+        if args.get("new_name"):
+            kwargs["name"] = str(args["new_name"]).strip()
+        parsed_col = parse_hex_color(args.get("hex_color"))
+        if parsed_col:
+            kwargs["color"] = parsed_col
+        if "hoist" in args and args["hoist"] is not None:
+            kwargs["hoist"] = bool(args["hoist"])
+        if "mentionable" in args and args["mentionable"] is not None:
+            kwargs["mentionable"] = bool(args["mentionable"])
+        if not kwargs:
+            return f"لم يتم تحديد تعديلات للرتبة **{cur_name}**."
+        await role.edit(**kwargs)
+        return f"تم تعديل الرتبة: **{role.name}**"
+
+    if name == "delete_role":
+        role_name = str(args.get("name", "")).strip()
+        role = discord.utils.get(guild.roles, name=role_name)
+        if not role or role.is_default():
+            return f"لم يتم العثور على الرتبة **{role_name}**."
+        await role.delete()
+        return f"تم حذف الرتبة: **{role_name}**"
+
+    if name == "assign_role":
+        member = find_member(guild, str(args.get("member_query", "")))
+        role_name = str(args.get("role_name", "")).strip()
+        role = discord.utils.get(guild.roles, name=role_name)
+        if not member:
+            return f"لم يتم العثور على العضو **{args.get('member_query')}**."
+        if not role or role.is_default():
+            return f"لم يتم العثور على الرتبة **{role_name}**."
+        await member.add_roles(role)
+        return f"تم منح رتبة **{role.name}** للعضو **{member.display_name}**"
+
+    if name == "remove_role":
+        member = find_member(guild, str(args.get("member_query", "")))
+        role_name = str(args.get("role_name", "")).strip()
+        role = discord.utils.get(guild.roles, name=role_name)
+        if not member:
+            return f"لم يتم العثور على العضو **{args.get('member_query')}**."
+        if not role or role.is_default():
+            return f"لم يتم العثور على الرتبة **{role_name}**."
+        await member.remove_roles(role)
+        return f"تم سحب رتبة **{role.name}** من العضو **{member.display_name}**"
+
+    if name == "send_announcement":
+        ch_name = str(args.get("channel_name", "")).strip()
+        text = str(args.get("message", "")).strip()
+        ch = discord.utils.get(guild.text_channels, name=ch_name)
+        if not ch or not text:
+            return f"تعذّر إرسال الرسالة إلى **{ch_name}**."
+        await ch.send(text[:1950])
+        return f"تم إرسال الرسالة إلى روم **{ch.name}**"
+
+    if name == "purge_messages":
+        ch_name = str(args.get("channel_name", "")).strip()
+        limit = max(1, min(100, int(args.get("limit", 10))))
+        ch = discord.utils.get(guild.text_channels, name=ch_name)
+        if not ch:
+            return f"لم يتم العثور على الروم الكتابي **{ch_name}**."
+        deleted = await ch.purge(limit=limit)
+        return f"تم حذف **{len(deleted)}** رسالة من روم **{ch.name}**"
+
+    if name == "timeout_member":
+        member = find_member(guild, str(args.get("member_query", "")))
+        minutes = int(args.get("minutes", 0))
+        reason = str(args.get("reason", "إجراء إداري")).strip()
+        if not member:
+            return f"لم يتم العثور على العضو **{args.get('member_query')}**."
+        if minutes <= 0:
+            await member.timeout(None, reason=reason)
+            return f"تم رفع التايم آوت عن **{member.display_name}**"
+        duration = datetime.timedelta(minutes=min(40320, minutes))
+        await member.timeout(duration, reason=reason)
+        return f"تم إعطاء تايم آوت للعضو **{member.display_name}** لمدة **{minutes}** دقيقة"
+
+    if name == "kick_or_ban_member":
+        member = find_member(guild, str(args.get("member_query", "")))
+        action = args.get("action", "kick")
+        reason = str(args.get("reason", "إجراء إداري")).strip()
+        if not member:
+            return f"لم يتم العثور على العضو **{args.get('member_query')}**."
+        if action == "ban":
+            await member.ban(reason=reason)
+            return f"تم حظر العضو **{member.display_name}** من السيرفر"
+        await member.kick(reason=reason)
+        return f"تم طرد العضو **{member.display_name}** من السيرفر"
+
+    return f"إجراء غير معروف: {name}"
+
+
+class ConfirmView(discord.ui.View):
+    def __init__(self, action_id: str, requester_id: int, timeout: float = 60.0):
+        super().__init__(timeout=timeout)
+        self.action_id = action_id
+        self.requester_id = requester_id
+        self.message: discord.Message | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("هذا التأكيد مخصص لصاحب الأمر فقط.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        pending_actions.pop(self.action_id, None)
+        for item in self.children:
+            item.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(content="انتهت مهلة التأكيد وتم إلغاء العملية.", view=self)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="تأكيد التنفيذ", style=discord.ButtonStyle.success)
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content="جاري تنفيذ الأوامر المعتمدة...", view=self)
+
+        data = pending_actions.pop(self.action_id, None)
+        if not data or not interaction.guild:
+            await interaction.followup.send("انتهت صلاحية هذا الطلب.", ephemeral=True)
+            return
+
+        results = []
+        for call in data["calls"]:
+            try:
+                res = await execute_single_action(interaction.guild, call)
+                results.append(f"• {res}")
+            except discord.Forbidden:
+                results.append(f"• لا أملك صلاحية كافية لتنفيذ: `{call['name']}` (تأكد أن رتبتي أعلى)")
+            except Exception as exc:
+                results.append(f"• خطأ أثناء تنفيذ `{call['name']}`: {exc}")
+
+        summary = "تم الانتهاء من التنفيذ:\n" + "\n".join(results)
+        await interaction.followup.send(summary[:1950])
+
+    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.danger)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        pending_actions.pop(self.action_id, None)
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content="تم إلغاء التنفيذ بناءً على طلبك.", view=self)
+
+
+@client.event
+async def on_ready():
+    print(f"Admin AI Bot ready: {client.user} (ID: {client.user.id})")
+
+
+@client.event
+async def on_message(msg: discord.Message):
+    if msg.author.bot or not client.user or not msg.guild:
+        return
+    if TARGET_CHANNEL_ID and msg.channel.id != TARGET_CHANNEL_ID:
+        return
+    if msg.author.id != ALLOWED_USER_ID:
+        return
+    if not (client.user in msg.mentions or await is_bot_reply(msg)):
+        return
+
+    prompt = strip_mention(msg.content, client.user.id)
+    if not prompt or is_dup(msg.id):
+        return
+
+    async with send_lock:
+        try:
+            async with msg.channel.typing():
+                text_out, calls = await asyncio.wait_for(analyze_or_plan(msg.guild, prompt), timeout=18)
+
+            if calls:
+                action_id = str(uuid.uuid4())[:8]
+                pending_actions[action_id] = {"calls": calls}
+                lines = [describe_action(c) for c in calls]
+                body = (
+                    f"{text_out + '\n\n' if text_out else ''}"
+                    f"**يرجى تأكيد تنفيذ الإجراءات التالية في السيرفر:**\n"
+                    + "\n".join(lines)
+                )
+                view = ConfirmView(action_id=action_id, requester_id=msg.author.id, timeout=60.0)
+                sent_msg = await msg.reply(body[:1950], view=view, mention_author=False)
+                view.message = sent_msg
+                return
+
+            reply = text_out or "لم أتمكن من صياغة رد واضح، يرجى إعادة صياغة الطلب."
+            history.append({"role": "user", "content": prompt})
+            history.append({"role": "assistant", "content": reply})
+
+            for i in range(0, len(reply), 1900):
+                part = reply[i : i + 1900]
+                if i == 0:
+                    await msg.reply(part, mention_author=False)
+                else:
+                    await msg.channel.send(part)
+
+        except asyncio.TimeoutError:
+            await msg.reply("استغرق التحليل وقتاً أطول من المعتاد، يرجى المحاولة مرة أخرى.", mention_author=False)
+        except Exception as exc:
+            print(f"Error on message {msg.id}: {exc}")
+            traceback.print_exc()
+            await msg.reply("حدث خطأ أثناء معالجة الطلب، راجع السجلات للتفاصيل.", mention_author=False)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=run_health_server, daemon=True).start()
+    client.run(DISCORD_TOKEN, reconnect=True)
